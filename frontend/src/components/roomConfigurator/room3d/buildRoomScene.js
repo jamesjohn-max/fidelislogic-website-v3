@@ -2,11 +2,12 @@ import * as THREE from "three";
 import { HEIGHTS, dirVector } from "../../../lib/roomSightlines";
 import { AUDIO_PREFERENCES, defaultSpeakerMount, nearestEdge } from "../../../lib/roomConfiguratorEngine";
 import { createPeopleKit } from "./buildPerson";
+import { createGltfPeopleKit } from "./buildPersonGltf";
 import { ROOMZ_SIZE, WIRED_SIZE, buildRoomzScheduler, buildWiredRoomPanel, roomzTexture, wiredPanelTexture } from "./roomzScheduler";
+import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import {
   PALETTE,
-  WALL_WHITE,
-  WALL_BEHIND_SCREEN,
+  roomTheme,
   floorFinish,
   ceilingColor as ceilingColorFor,
   topFinish,
@@ -15,6 +16,10 @@ import {
   tableBase,
   glazing,
   ceilingLights,
+  credenza,
+  pottedPlant,
+  roundedBox,
+  backdropTexture,
 } from "./interiorStyle";
 
 // How thick the walls are: they're built outward from the room's measured size.
@@ -541,7 +546,9 @@ function seatLook(seat, screens) {
 // Returns the scene plus handles the viewer needs: the walls (to cut away the ones
 // between the camera and the room), each seat's chair and person, the ceiling, the
 // floor-level overlays and the things you can pick.
-export function buildRoomScene({ room, layoutResult, tableOffset, seats, seatSources, screens, cameras, devices, finishes, audioPreference, roomName }) {
+// `renderer` is optional but wanted: with one, the scene gets a baked studio
+// environment, which is most of what makes the materials read as real.
+export function buildRoomScene({ room, layoutResult, tableOffset, seats, seatSources, screens, cameras, devices, finishes, audioPreference, roomName, renderer, humanModel }) {
   const scene = new THREE.Scene();
   const disposables = [];
   const textures = {};
@@ -552,32 +559,53 @@ export function buildRoomScene({ room, layoutResult, tableOffset, seats, seatSou
   // door is glazed.
   const kit = createStyleKit();
   const span2 = Math.max(room.length, room.width);
+  // How this room is dressed: a focus booth, a meeting room, a boardroom or an assembly
+  // space, read off the plan as it stands. It sets the walls, the display wall and the
+  // seating — see roomTheme in interiorStyle.
+  const theme = roomTheme({ room, seats: seats.length, hasTable: layoutResult.tableShape.type !== "none" });
   const chosenWalls = finishes.wallMaterials || [];
   const floorSpec = floorFinish(finishes.floorType);
+  const topSpec = topFinish(finishes.tableTopMaterial);
   const ceilingColor = ceilingColorFor(finishes.ceilingType);
   const materials = {
-    // A little self-glow keeps satin white reading as white on walls the overhead
-    // light only grazes.
-    wall: kit.finish(WALL_WHITE, span2 / 1.5, room.height / 1.5, { emissive: WALL_WHITE.color, emissiveIntensity: 0.22 }),
-    featureWall: kit.finish(WALL_BEHIND_SCREEN, span2 / 1.5, room.height / 1.5, { emissive: WALL_BEHIND_SCREEN.color, emissiveIntensity: 0.16 }),
+    // Shaded by the studio environment rather than by self-glow, so a surface the key
+    // light only grazes still picks up bounce instead of going flat.
+    wall: kit.finish(theme.wall, span2 / 1.5, room.height / 1.5),
+    featureWall: kit.finish(theme.feature, span2 / 1.5, room.height / 1.5),
     glassWall: new THREE.MeshPhysicalMaterial({ color: 0xd6dde1, roughness: 0.05, metalness: 0, transparent: true, opacity: 0.18, depthWrite: false }),
-    floor: kit.finish(floorSpec, room.length / floorSpec.tile, room.width / floorSpec.tile, { emissive: floorSpec.color, emissiveIntensity: floorSpec.texture === "carpet" ? 0.05 : 0.12 }),
-    // Lit mostly by its own light fittings, which the sky light can't reach.
-    ceiling: mat(ceilingColor, { roughness: 1, emissive: ceilingColor, emissiveIntensity: 0.4 }),
+    floor: kit.finish(floorSpec, room.length / floorSpec.tile, room.width / floorSpec.tile, {
+      metalness: floorSpec.metalness ?? 0,
+    }),
+    // Lit mostly by its own light fittings, which the key light can't reach.
+    ceiling: mat(ceilingColor, { roughness: 1, emissive: ceilingColor, emissiveIntensity: 0.3 }),
     top: finishes.tableTopMaterial === "Glass"
       ? new THREE.MeshPhysicalMaterial({ color: 0xcfd8dc, roughness: 0.05, transmission: 0.6, transparent: true, opacity: 0.55, thickness: 0.02 })
-      : kit.finish(topFinish(finishes.tableTopMaterial), 2, 1, { emissive: PALETTE.tableWhite, emissiveIntensity: 0.1 }),
-    base: mat(PALETTE.baseGrey, { roughness: 0.35 }),
-    chair: mat(PALETTE.chairGrey, { roughness: 0.55 }),
-    chairBase: mat(PALETTE.chrome, { metalness: 0.9, roughness: 0.22 }),
-    castor: mat(0x9ea1a5, { roughness: 0.5 }),
+      // A lacquered top: the environment does the reflecting, so a low roughness is
+      // all the gloss it needs. An extruded top's UVs are its own plan coordinates in
+      // metres, so one repeat per `tile` metres puts the grain at life size on a desk
+      // and on a ten-seat boardroom table alike.
+      : kit.finish(topSpec, 1 / topSpec.tile, 1 / topSpec.tile, { metalness: 0.04 }),
+    base: mat(PALETTE.baseGrey, { roughness: 0.4 }),
+    chair: kit.leather(theme.leather),
+    chairSeam: mat(theme.seam, { roughness: 0.7 }),
+    chairBase: mat(PALETTE.chrome, { metalness: 0.95, roughness: 0.16 }),
+    castor: mat(PALETTE.castor, { roughness: 0.45, metalness: 0.3 }),
     chairActive: mat(0x2563eb, { roughness: 0.6, emissive: 0x0b2a6b, side: THREE.DoubleSide }),
+    // Casework and props.
+    casework: mat(PALETTE.casework, { roughness: 0.4, metalness: 0.02 }),
+    caseworkShadow: mat(PALETTE.caseworkShadow, { roughness: 0.6 }),
+    pot: mat(PALETTE.pot, { roughness: 0.5 }),
+    soil: mat(PALETTE.soil, { roughness: 1 }),
+    leaf: mat(PALETTE.leaf, { roughness: 0.65, side: THREE.DoubleSide }),
+    leafDark: mat(PALETTE.leafDark, { roughness: 0.7, side: THREE.DoubleSide }),
     // A head in the way of the selected seat's view.
     // See-through, so how much of the screen it hides still shows.
     blocker: mat(0xef4444, { roughness: 0.6, emissive: 0x5a1010, transparent: true, opacity: 0.5, depthWrite: false }),
     metal: mat(PALETTE.chrome, { metalness: 0.85, roughness: 0.25 }),
     device: mat(0x1a1c20, { roughness: 0.4 }),
-    door: mat(PALETTE.doorWhite, { roughness: 0.3, emissive: PALETTE.doorWhite, emissiveIntensity: 0.15 }),
+    // No self-glow: the environment map lights it now, and the glow only flattened a
+    // door that is one of the largest plain surfaces in the room.
+    door: mat(PALETTE.doorWhite, { roughness: 0.45 }),
     doorFrame: mat(PALETTE.frameGrey, { roughness: 0.35 }),
     // Ceiling mics and speakers: faded in the overview, where they'd float over the
     // table with the ceiling lifted off.
@@ -585,25 +613,70 @@ export function buildRoomScene({ room, layoutResult, tableOffset, seats, seatSou
   };
   disposables.push(kit);
 
-  // Light: bright and neutral, so the whites stay white and the greys stay grey.
-  scene.add(new THREE.HemisphereLight(0xffffff, 0xdfe1e4, 1.8));
-  const sun = new THREE.DirectionalLight(0xffffff, 1.6);
-  // Nearly overhead, like ceiling lights: furniture casts soft shadows beneath it,
-  // but the walls don't throw a band of shadow across the floor.
-  sun.position.set(room.length * 0.08, room.height * 8, room.width * 0.12);
-  sun.castShadow = true;
-  const span = Math.max(room.length, room.width) / 2 + 1;
-  Object.assign(sun.shadow.camera, { left: -span, right: span, top: span, bottom: -span, near: 0.5, far: room.height * 12 });
-  sun.shadow.mapSize.set(2048, 2048);
-  sun.shadow.bias = -0.0005;
-  sun.shadow.normalBias = 0.02;
-  scene.add(sun);
+  // Light: a studio set-up, like the reference illustration. An environment map does
+  // the ambient and all the reflecting (which is what makes chrome read as chrome and
+  // leather as leather), with a soft key from high and in front for the shadows, a
+  // cool fill opposite to keep the shaded sides from going muddy, and a dim rim that
+  // separates the furniture from the wall behind it.
+  if (renderer) {
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    const env = new RoomEnvironment();
+    scene.environment = pmrem.fromScene(env, 0.04).texture;
+    scene.environmentIntensity = 0.85;
+    env.dispose();
+    pmrem.dispose();
+    disposables.push({ dispose: () => scene.environment?.dispose() });
+  } else {
+    // No renderer to bake an environment with: fall back to a plain ambient fill.
+    scene.add(new THREE.HemisphereLight(0xffffff, 0xdfe1e4, 1.6));
+  }
+  const key = new THREE.DirectionalLight(0xfff6ec, renderer ? 1.7 : 1.5);
+  // High and a little to one side, like a softbox over the corner the view looks from:
+  // furniture drops a soft shadow, but the walls don't band the floor.
+  key.position.set(room.length * 0.5, room.height * 6, room.width * 0.75);
+  key.castShadow = true;
+  const span = Math.max(room.length, room.width) / 2 + 1.5;
+  Object.assign(key.shadow.camera, { left: -span, right: span, top: span, bottom: -span, near: 0.5, far: room.height * 10 });
+  key.shadow.mapSize.set(2048, 2048);
+  key.shadow.bias = -0.0004;
+  key.shadow.normalBias = 0.02;
+  // A wide, soft penumbra: contact shadows stay crisp, the rest falls away gently.
+  key.shadow.radius = 4;
+  scene.add(key);
+  const fill = new THREE.DirectionalLight(0xdce6f2, 0.45);
+  fill.position.set(-room.length * 0.7, room.height * 2, -room.width * 0.5);
+  scene.add(fill);
+  const rim = new THREE.DirectionalLight(0xffffff, 0.3);
+  rim.position.set(0, room.height * 1.2, -room.width * 1.6);
+  scene.add(rim);
+
+  // The room is photographed against a studio sweep rather than cut out on flat white:
+  // a graded backdrop gives the white casework something to sit against, and stops the
+  // top of the frame reading as a blown-out void.
+  const backdrop = backdropTexture();
+  scene.background = backdrop;
+  disposables.push(backdrop);
 
   // Floor.
   const floor = new THREE.Mesh(new THREE.PlaneGeometry(room.length, room.width), materials.floor);
   floor.rotation.x = -Math.PI / 2;
   floor.receiveShadow = true;
   scene.add(floor);
+
+  // The soft shadow the whole room box drops on the backdrop, as the reference has.
+  // Invisible in itself — it only darkens where the key light is blocked.
+  const groundShadow = new THREE.Mesh(
+    new THREE.PlaneGeometry(span2 * 4, span2 * 4),
+    new THREE.ShadowMaterial({ opacity: 0.16 })
+  );
+  groundShadow.rotation.x = -Math.PI / 2;
+  // Between the room's floor (0) and the corridor floor the entrance snapshot lays
+  // down (-0.004). Sharing a height with either would set the two planes fighting
+  // over the depth buffer.
+  groundShadow.position.y = -0.002;
+  groundShadow.receiveShadow = true;
+  groundShadow.userData.outline = false;
+  scene.add(groundShadow);
 
   // Walls: which is the screen's, and which (if any) is glazed.
   const mainScreen = screens.find((sc) => sc.mount === "wall");
@@ -654,7 +727,9 @@ export function buildRoomScene({ room, layoutResult, tableOffset, seats, seatSou
 
   // Chairs and people, one per seat actually in the room. Theatre seating has no table
   // to rest on, so hands go in laps there.
-  const people = createPeopleKit();
+  // Figures are built from primitives unless a rigged character has been loaded and
+  // handed in — see buildPersonGltf, which is a flagged prototype, not the default.
+  const people = humanModel ? createGltfPeopleKit(humanModel) : createPeopleKit();
   const pose = layoutResult.tableShape.type === "none" ? "lap" : "table";
   const seatObjects = seats.map((s, i) => {
     const holder = new THREE.Group();
@@ -664,7 +739,12 @@ export function buildRoomScene({ room, layoutResult, tableOffset, seats, seatSou
     chair.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.userData.seatIndex = i; } });
     holder.add(chair);
     const { person, headMeshes } = people.makePerson(i, { pose, look: seatLook(s, screens) });
-    person.traverse((o) => { if (o.isMesh) o.userData.seatIndex = i; });
+    person.traverse((o) => {
+      if (!o.isMesh) return;
+      o.userData.seatIndex = i;
+      // No hairline on the mannequins: every limb facet would become a line.
+      o.userData.outline = false;
+    });
     holder.add(person);
     holder.userData = { seatIndex: i, source: seatSources?.[i] };
     scene.add(holder);
@@ -672,7 +752,17 @@ export function buildRoomScene({ room, layoutResult, tableOffset, seats, seatSou
   });
 
   // Devices.
-  screens.forEach((s) => scene.add(buildScreen(s, room, textures)));
+  screens.forEach((s) => {
+    scene.add(buildScreen(s, room, textures));
+    // A display this size is a light source in its own right: it washes the table and
+    // the credenza in front of it with cool light, which is one of the things that reads
+    // as a room with something running in it rather than a room with a dark panel on the
+    // wall. Falls off with distance and casts no shadows — it is a fill, not a key.
+    const facing = dirVector(s.angle);
+    const glow = new THREE.PointLight(0xdbe6ff, Math.min(6, s.width * s.height * 2.2), 4.5, 2);
+    glow.position.copy(toWorld(room, s.x + facing.x * 0.45, s.y + facing.y * 0.45, s.center));
+    scene.add(glow);
+  });
   cameras.forEach((c) => {
     const obj = buildCamera(c, room);
     if (obj) scene.add(obj);
@@ -715,6 +805,68 @@ export function buildRoomScene({ room, layoutResult, tableOffset, seats, seatSou
     return { object: g, spot };
   });
 
+  // Fit-out that every real room of this kind has but the plan doesn't place: a
+  // credenza under the displays (where the theme has one — a focus booth has no room for
+  // it and an assembly space has a stage there instead) and a plant in a
+  // corner. All of it is decor — it carries no equipment and is skipped wherever it
+  // would foul something the plan did place.
+  if (mainScreen && screenWall && theme.credenza) {
+    const f = wallFrame(screenWall);
+    const screenAt = toWorld(room, mainScreen.x, mainScreen.y, 0).sub(f.centre).dot(f.along);
+    const facing = WALL_INTO_ROOM[screenWall];
+    const onThisWall = (item) => wallOf(item, room) === screenWall;
+    // How far along this wall anything else already sits, as a half-width to clear.
+    const taken = [
+      ...devices.door.filter(onThisWall).map((d) => ({ at: toWorld(room, d.x, d.y, 0).sub(f.centre).dot(f.along), half: 0.75 })),
+      ...devices.bookingPanel.filter(onThisWall).map((b) => ({ at: toWorld(room, b.x, b.y, 0).sub(f.centre).dot(f.along), half: 0.3 })),
+    ];
+    const clear = (at, half) => taken.every((t) => Math.abs(t.at - at) > t.half + half);
+    const against = (obj, at, out, y) => {
+      obj.position.copy(f.centre.clone().addScaledVector(f.along, at).addScaledVector(f.inward, out).setY(y));
+      faceAngle(obj, facing);
+      scene.add(obj);
+      wallItems.push({ object: obj, wall: screenWall });
+    };
+
+    const deskWidth = Math.max(1.2, Math.min(mainScreen.width * 1.7, f.length - 1.2));
+    if (deskWidth >= 1.2 && clear(screenAt, deskWidth / 2)) {
+      against(credenza(deskWidth, materials), screenAt, 0.23, 0);
+    }
+  }
+  // The plant goes in whichever corner is emptiest — clear of every seat, the table
+  // and the door — and nowhere at all if no corner has room.
+  {
+    const clearance = 0.75;
+    const obstacles = [
+      ...seats.map((s) => toWorld(room, s.x, s.y, 0)),
+      ...devices.door.map((d) => toWorld(room, d.x, d.y, 0)),
+      ...screens.filter((s) => s.mount !== "wall").map((s) => toWorld(room, s.x, s.y, 0)),
+    ];
+    // Theatre seating has no table, so there is no box to keep away from.
+    const box3 = new THREE.Box3().setFromObject(tables);
+    const tableBox = box3.isEmpty() ? null : box3;
+    const inset = 0.45;
+    const best = [
+      [-1, -1], [1, -1], [-1, 1], [1, 1],
+    ]
+      .map(([sx, sz]) => new THREE.Vector3(sx * (room.length / 2 - inset), 0, sz * (room.width / 2 - inset)))
+      .map((p) => ({
+        p,
+        room: Math.min(
+          ...obstacles.map((o) => p.distanceTo(o)),
+          tableBox
+            ? Math.hypot(Math.max(tableBox.min.x - p.x, 0, p.x - tableBox.max.x), Math.max(tableBox.min.z - p.z, 0, p.z - tableBox.max.z))
+            : Infinity
+        ),
+      }))
+      .sort((a, b) => b.room - a.room)[0];
+    if (best && best.room >= clearance) {
+      const plant = pottedPlant(materials);
+      plant.position.copy(best.p);
+      scene.add(plant);
+    }
+  }
+
   // What an outside view of the entrance needs: the door, its scheduler, and which
   // way is out of the room and along its wall (world directions).
   let entrance = null;
@@ -750,6 +902,10 @@ export function buildRoomScene({ room, layoutResult, tableOffset, seats, seatSou
     materials,
     dispose() {
       scene.traverse((o) => {
+        // Anything cloned from a shared asset — the glTF character's geometry and
+        // materials are the same objects in every seat and survive this scene — is left
+        // alone. Disposing them here would blank the figures on the next rebuild.
+        if (o.userData.shared) return;
         if (o.geometry) o.geometry.dispose();
         const m = o.material;
         (Array.isArray(m) ? m : m ? [m] : []).forEach((x) => x.dispose());

@@ -15,8 +15,10 @@ import {
   CLASSROOM_DESK_DEPTH,
   displaySpec,
   planSeatTotal,
+  generateFovPolygon,
 } from "./roomConfiguratorEngine";
 import { resolveMicRange, micCoverageReport, speakerCoverageReport } from "./roomAudioCoverage";
+import { placedCameras, placedScreens } from "./roomSightlines";
 
 // This report is built from the configurator's data model with jsPDF's own drawing
 // primitives (text/rect/ellipse/lines); only the room diagram comes from the live
@@ -380,7 +382,16 @@ function drawDiagram(doc, y, height, boxW, state, layoutResult, removedChairIndi
   doc.setLineWidth(0.6);
   doc.rect(originX, originY, room.length * scale, room.width * scale, "S");
 
-  if (overlay) overlay({ toPage, scale, roomRect: [originX, originY, room.length * scale, room.width * scale] });
+  if (overlay) {
+    overlay({ toPage, scale, roomRect: [originX, originY, room.length * scale, room.width * scale] });
+    // A filled overlay (the microphone union) paints over the border it was clipped to,
+    // which leaves the room looking open on whichever sides the coverage reaches. The
+    // walls are the one thing every reading of this plan depends on, so they go back on
+    // top of it.
+    setDraw(doc, ROOM_BORDER);
+    doc.setLineWidth(0.6);
+    doc.rect(originX, originY, room.length * scale, room.width * scale, "S");
+  }
 
   // Ruler ticks + labels along the bottom and left edges.
   const stepX = niceTickStep(room.length);
@@ -474,7 +485,12 @@ function loadImage(src) {
   });
 }
 
-async function renderDiagramToCanvas(container) {
+// Returns the rasterized plan plus the viewBox it was drawn from, in metres — that is
+// what lets the PDF put a coverage overlay back on top of the picture in exactly the
+// right place. `stripCoverage` leaves out the on-screen coverage layers, so the report
+// gets the layout on its own and draws one kind of coverage per page over it instead of
+// inheriting whatever the planner happened to have switched on.
+async function renderDiagramToCanvas(container, stripCoverage = false) {
   const svg = container?.querySelector("svg");
   if (!svg) return null;
   try {
@@ -483,6 +499,7 @@ async function renderDiagramToCanvas(container) {
     const pxH = Math.round((pxW * vb.height) / vb.width);
 
     const clone = svg.cloneNode(true);
+    if (stripCoverage) clone.querySelectorAll("[data-coverage]").forEach((node) => node.remove());
     clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
     clone.setAttribute("width", String(pxW));
     clone.setAttribute("height", String(pxH));
@@ -513,7 +530,7 @@ async function renderDiagramToCanvas(container) {
       ctx.fillStyle = "#ffffff";
       ctx.fillRect(0, 0, pxW, pxH);
       ctx.drawImage(img, 0, 0, pxW, pxH);
-      return canvas;
+      return { canvas, viewBox: { x: vb.x, y: vb.y, w: vb.width, h: vb.height } };
     } finally {
       URL.revokeObjectURL(url);
     }
@@ -525,7 +542,13 @@ async function renderDiagramToCanvas(container) {
 // Places the captured canvas into the same box the native diagram would have used,
 // letterboxing on whichever axis the image doesn't fill so its own aspect ratio (the
 // room's real proportions) is never distorted.
-function drawDiagramImage(doc, y, height, boxW, canvas) {
+// Draws the rasterized plan, and — given `room` and an `overlay` — hands the overlay the
+// same { toPage, scale, roomRect } transform the vector diagram does, worked out from
+// where the image actually landed. The viewBox is in metres, so a point in the room maps
+// onto the picture exactly; coverage drawn through this sits on the real plan rather than
+// on a redrawn approximation of it.
+function drawDiagramImage(doc, y, height, boxW, plan, room = null, overlay = null) {
+  const { canvas, viewBox } = plan;
   const boxX = MARGIN;
   const imgAspect = canvas.width / canvas.height;
   const boxAspect = boxW / height;
@@ -541,6 +564,12 @@ function drawDiagramImage(doc, y, height, boxW, canvas) {
   const drawY = y + (height - drawH) / 2;
   const dataUrl = canvas.toDataURL("image/png");
   doc.addImage(dataUrl, "PNG", drawX, drawY, drawW, drawH, undefined, "FAST");
+
+  if (!overlay || !room) return;
+  const scale = drawW / viewBox.w; // mm per metre
+  const toPage = (mx, my) => [drawX + (mx - viewBox.x) * scale, drawY + (my - viewBox.y) * scale];
+  const [rx, ry] = toPage(0, 0);
+  overlay({ toPage, scale, roomRect: [rx, ry, room.length * scale, room.width * scale] });
 }
 
 // A 3D picture of the room (Room Planner v2), in a card like the photos'. It arrives
@@ -1007,8 +1036,31 @@ function strokeDeviceTableFrame(doc, top, bottom, cols = DEVICE_TABLE_COLS) {
   }
 }
 
+const DEVICE_TABLE_LINE_H = 3.4;
+const DEVICE_TABLE_ROW_PAD = 1.2;
+// Text is inset 2mm from each column rule, so a cell has this much of its column to use.
+const cellWidth = (col) => col.w - 4;
+
+// A row's cells, each wrapped to its own column. Columns are sized for the values they
+// usually hold, but a few run long whatever width they are given — a 360° camera's spec
+// names its mics, its lack of a speaker and what it has to be paired with — and those
+// used to be drawn straight over the next column. Wrapping is measured with the same
+// font the cell is drawn in, since column 0 is bold and the rest are not.
+function wrapRow(doc, row, cols) {
+  doc.setFontSize(7.6);
+  return row.map((cell, i) => {
+    doc.setFont("helvetica", i === 0 ? "bold" : "normal");
+    return doc.splitTextToSize(String(cell), cellWidth(cols[i]));
+  });
+}
+
+const rowHeight = (lines) =>
+  Math.max(DEVICE_TABLE_ROW_H, Math.max(...lines.map((l) => l.length)) * DEVICE_TABLE_LINE_H + DEVICE_TABLE_ROW_PAD * 2);
+
 // Rows that would run past the bottom of the page continue on the next one
 // (`newPage` adds it and returns where content starts), under a repeated header row.
+// Rows are as tall as their tallest cell needs, so a wrapped spec pushes its own row
+// down instead of colliding with the row under it.
 function drawDeviceTable(doc, y, rows, newPage, cols = DEVICE_TABLE_COLS) {
   if (!rows.length) return y;
   let segmentTop = y;
@@ -1016,24 +1068,29 @@ function drawDeviceTable(doc, y, rows, newPage, cols = DEVICE_TABLE_COLS) {
 
   // Alternating row tint reads as a real data table rather than a loose text list.
   rows.forEach((row, r) => {
-    if (cursorY + DEVICE_TABLE_ROW_H > CONTENT_BOTTOM) {
+    const lines = wrapRow(doc, row, cols);
+    const h = rowHeight(lines);
+    if (cursorY + h > CONTENT_BOTTOM) {
       strokeDeviceTableFrame(doc, segmentTop, cursorY, cols);
       segmentTop = newPage();
       cursorY = drawDeviceTableHeader(doc, segmentTop, cols);
     }
     if (r % 2 === 1) {
       setFill(doc, CARD_TINT);
-      doc.rect(MARGIN, cursorY, CONTENT_W, DEVICE_TABLE_ROW_H, "F");
+      doc.rect(MARGIN, cursorY, CONTENT_W, h, "F");
     }
     let colX = MARGIN;
     doc.setFontSize(7.6);
-    row.forEach((cell, i) => {
+    lines.forEach((cellLines, i) => {
       setText(doc, i === 0 ? BRAND_NAVY : SLATE_700);
       doc.setFont("helvetica", i === 0 ? "bold" : "normal");
-      doc.text(String(cell), colX + 2, cursorY + DEVICE_TABLE_ROW_H / 2 + 1.3);
+      // The cell's lines as a block, centred in the row — which leaves a single-line
+      // row sitting exactly where it always did.
+      const top = cursorY + (h - cellLines.length * DEVICE_TABLE_LINE_H) / 2;
+      cellLines.forEach((line, k) => doc.text(line, colX + 2, top + (k + 1) * DEVICE_TABLE_LINE_H - 0.4));
       colX += cols[i].w;
     });
-    cursorY += DEVICE_TABLE_ROW_H;
+    cursorY += h;
   });
 
   strokeDeviceTableFrame(doc, segmentTop, cursorY, cols);
@@ -1044,7 +1101,10 @@ function drawDeviceTable(doc, y, rows, newPage, cols = DEVICE_TABLE_COLS) {
 
 // The coverage plan is the native vector plan (never the rasterized live canvas) so the
 // discs can be drawn into it in the PDF's own coordinates.
-const AUDIO_PLAN_H = 86;
+// Each kind of coverage gets a page to itself, so the plan is drawn large: overlaid on
+// one diagram, a room's mic discs, speaker rings and camera wedges became a single wash
+// that nobody could read a specific device out of.
+const COVERAGE_PLAN_H = 118;
 // A mic reads as a tinted area, a speaker as a dashed ring — the same way round as the
 // on-screen overlay, where a mic is tinted and a speaker dotted.
 const MIC_AREA = [219, 238, 248];
@@ -1065,8 +1125,9 @@ function drawCoverageCaveat(doc, y) {
 const MOUNT_LABEL = { ceiling: "Ceiling", wall: "Wall", table: "Table" };
 // Per-device names: DEVICE_LABELS has the plural category names ("Microphones").
 const AUDIO_DEVICE_LABEL = { microphone: "Microphone", speaker: "Speaker", camera: "360° camera" };
-// Cells are drawn, never wrapped or clipped, so each column is sized to the widest value
-// it can hold at 7.6pt — Range has to take "15 m · whole room", not just "1.52 m".
+// A cell too wide for its column wraps and makes its row taller, so these widths decide
+// how the table reads rather than whether it holds together — Range is sized to take
+// "15 m · whole room" on one line, not just "1.52 m".
 const AUDIO_TABLE_COLS = [
   { label: "Ref", w: 15 },
   { label: "Device", w: 32 },
@@ -1088,6 +1149,20 @@ const coversRoom = (s, room) =>
   [[0, 0], [room.length, 0], [0, room.width], [room.length, room.width]]
     .every(([cx, cy]) => Math.hypot(cx - s.x, cy - s.y) <= s.range);
 
+// Coverage is drawn over the room's picture, not under its furniture as the vector plan
+// used to do it, so a solid tint would hide the very layout the page is there to show.
+// The fills go down translucent and the outlines stay solid, which keeps each source's
+// edge crisp. Two overlapping areas do therefore read a shade darker where they meet —
+// the cost of being able to see the table and chairs through them, and the outlines
+// still say which source is which.
+const COVERAGE_FILL_ALPHA = 0.26;
+function withFillAlpha(doc, draw) {
+  doc.saveGraphicsState();
+  doc.setGState(new doc.GState({ opacity: COVERAGE_FILL_ALPHA }));
+  draw();
+  doc.restoreGraphicsState();
+}
+
 function drawCoverageDiscs(doc, { toPage, scale, roomRect }, room, mics, speakers) {
   const [rx, ry, rw, rh] = roomRect;
   const clipped = (draw) => {
@@ -1106,7 +1181,7 @@ function drawCoverageDiscs(doc, { toPage, scale, roomRect }, room, mics, speaker
   // Every fill first, then every outline: otherwise the next mic's fill paints over the
   // last one's ring, and a mic inside another's reach loses its own edge entirely.
   setFill(doc, MIC_AREA);
-  mics.forEach((s) => clipped(() => disc(s, "F")));
+  withFillAlpha(doc, () => mics.forEach((s) => clipped(() => disc(s, "F"))));
   setDraw(doc, BRAND_BLUE);
   doc.setLineWidth(0.4);
   mics.forEach((s) => clipped(() => disc(s, "S")));
@@ -1209,26 +1284,41 @@ function drawCoverageGaps(doc, y, rows) {
 // this asks them rather than second-guessing the device lists.
 const hasAudioSources = (state) => micCoverageReport(state).sources.length > 0 || speakerCoverageReport(state).sources.length > 0;
 
-// The whole section below its title: the plan with every disc on it, the per-source
-// table, the two gap lists, then the caveat. `newPage` is the entry point's, so a long
-// table pages itself and the verdict is never left hanging over the footer.
-function drawAudioCoverage(doc, y, state, layoutResult, removedChairIndices, chairOffsets, newPage) {
-  const micReport = micCoverageReport(state);
-  const speakerReport = speakerCoverageReport(state);
-  const mics = micReport.sources;
-  const speakers = speakerReport.sources;
+// One kind of coverage, on a page of its own: the plan showing only this kind, its
+// legend, the devices that drew it, and the seats it misses. Microphones and speakers
+// are answered separately because they are separate problems with separate fixes —
+// drawn over each other, neither could be read.
+// `newPage` is the entry point's, so a long table pages itself and the verdict is never
+// left hanging over the footer.
+// The picture a coverage page is built on: the room exactly as the Room Layout Diagram
+// shows it — table, chairs, display, door and every device where the planner put them —
+// with this page's coverage drawn over it. The rasterized live plan is the same artwork
+// page 1 uses, so the two always agree; if it could not be rendered the vector plan
+// stands in, and the overlay lands correctly on either.
+function drawCoveragePlan(doc, y, src, overlay) {
+  const { state, layoutResult, removedChairIndices, chairOffsets, plan } = src;
+  if (plan) drawDiagramImage(doc, y, COVERAGE_PLAN_H, CONTENT_W, plan, state.room, overlay);
+  else drawDiagram(doc, y, COVERAGE_PLAN_H, CONTENT_W, state, layoutResult, removedChairIndices, chairOffsets, overlay);
+}
+
+function drawAudioCoverage(doc, y, kind, src) {
+  const { state, newPage } = src;
+  const isMic = kind === "mic";
+  const report = isMic ? micCoverageReport(state) : speakerCoverageReport(state);
+  const sources = report.sources;
   const seats = state.seats ?? [];
+  const mics = isMic ? sources : [];
+  const speakers = isMic ? [] : sources;
 
-  drawDiagram(doc, y, AUDIO_PLAN_H, CONTENT_W, state, layoutResult, removedChairIndices, chairOffsets, (ctx) =>
-    drawCoverageDiscs(doc, ctx, state.room, mics, speakers)
-  );
-  let cursorY = drawCoverageLegend(doc, MARGIN, y + AUDIO_PLAN_H + 4, mics, speakers) + 2;
+  drawCoveragePlan(doc, y, src, (ctx) => drawCoverageDiscs(doc, ctx, state.room, mics, speakers));
+  let cursorY = drawCoverageLegend(doc, MARGIN, y + COVERAGE_PLAN_H + 4, mics, speakers) + 2;
 
-  cursorY = drawDeviceTable(doc, cursorY, audioTableRows(state, [...mics, ...speakers]), newPage, AUDIO_TABLE_COLS) + 2;
+  cursorY = drawDeviceTable(doc, cursorY, audioTableRows(state, sources), newPage, AUDIO_TABLE_COLS) + 2;
 
   const gaps = [
-    ["Seats no microphone hears:", coverageGapText(micReport, seats, "microphone")],
-    ["Seats no speaker reaches:", coverageGapText(speakerReport, seats, "speaker")],
+    isMic
+      ? ["Seats no microphone hears:", coverageGapText(report, seats, "microphone")]
+      : ["Seats no speaker reaches:", coverageGapText(report, seats, "speaker")],
   ];
   const gapsH = gaps.reduce((h, [label, text]) => {
     doc.setFont("helvetica", "bold");
@@ -1242,6 +1332,110 @@ function drawAudioCoverage(doc, y, state, layoutResult, removedChairIndices, cha
   cursorY = drawCoverageGaps(doc, cursorY + 2, gaps);
 
   return drawCoverageCaveat(doc, cursorY + 2);
+}
+
+// --- camera coverage ---------------------------------------------------------------------
+
+// What each camera actually frames, on its own plan. The wedge is the same geometry the
+// configurator's canvas draws (generateFovPolygon), already clipped to the room, so the
+// report and the screen can never disagree about what a camera sees.
+const FOV_AREA = [222, 243, 248];
+const CAMERA_DEVICE_LABEL = { camera: "Camera", tableCam: "360° table camera", videoBar: "Video bar", allInOne: "All-in-one display" };
+const CAMERA_TABLE_COLS = [
+  { label: "Ref", w: 15 },
+  { label: "Device", w: 38 },
+  { label: "Field of view", w: 26 },
+  { label: "Aim", w: 18 },
+  { label: "Height", w: 20 },
+  { label: "Position", w: CONTENT_W - 15 - 38 - 26 - 18 - 20 },
+];
+
+// Each camera's wedge, filled then outlined — fills first for the same reason the mic
+// discs do it, so one camera's tint never paints out another's edge.
+// A 360° camera sees the whole room, so filling its wedge would tint every square metre
+// and leave the directional cameras' wedges invisible inside it — the overlap problem
+// this page exists to solve. It is drawn as the room's own edge instead, the same way a
+// speaker that reaches every corner is, and the table says "whole room" in words.
+function drawCameraWedges(doc, { toPage, roomRect }, room, cameras) {
+  const [rx, ry, rw, rh] = roomRect;
+  const wedges = cameras
+    .filter((c) => c.fov < 360)
+    .map((c) => generateFovPolygon(c.x, c.y, c.angle, c.fov, room).map(({ x, y }) => toPage(x, y)));
+  const draw = (pts, style) => {
+    if (pts.length < 3) return;
+    const [sx, sy] = pts[0];
+    doc.lines(pts.slice(1).map(([px, py], i) => [px - pts[i][0], py - pts[i][1]]), sx, sy, [1, 1], style, true);
+  };
+  setFill(doc, FOV_AREA);
+  withFillAlpha(doc, () => wedges.forEach((pts) => draw(pts, "F")));
+  setDraw(doc, DEVICE_BLUE);
+  doc.setLineWidth(0.4);
+  wedges.forEach((pts) => draw(pts, "S"));
+
+  if (cameras.some((c) => c.fov >= 360)) {
+    doc.setLineDashPattern([1.2, 1.2], 0);
+    doc.rect(rx + 0.7, ry + 0.7, rw - 1.4, rh - 1.4, "S");
+    doc.setLineDashPattern([], 0);
+  }
+}
+
+function drawCameraLegend(doc, x, y, cameras) {
+  const cy = y + 1.6;
+  let cursorX = x;
+  doc.setFont("helvetica", "normal");
+  doc.setFontSize(6.3);
+  const item = (label, swatch) => {
+    swatch(cursorX + 1.4, cy);
+    setText(doc, SLATE_700);
+    doc.text(label, cursorX + 4.4, y + 2.2);
+    cursorX += 4.4 + doc.getTextWidth(label) + 7;
+  };
+  if (cameras.some((c) => c.fov < 360)) {
+    item("Camera field of view", (cx, ccy) => {
+      setFill(doc, FOV_AREA); setDraw(doc, DEVICE_BLUE); doc.setLineWidth(0.3);
+      doc.circle(cx, ccy, 1.4, "FD");
+    });
+  }
+  if (cameras.some((c) => c.fov >= 360)) {
+    item("360° camera · whole room", (cx, ccy) => {
+      setDraw(doc, DEVICE_BLUE); doc.setLineWidth(0.4);
+      doc.setLineDashPattern([0.6, 0.6], 0);
+      doc.rect(cx - 1.4, ccy - 1.4, 2.8, 2.8, "S");
+      doc.setLineDashPattern([], 0);
+    });
+  }
+  return y + 5;
+}
+
+const cameraTableRows = (cameras) =>
+  cameras.map((c) => [
+    c.code,
+    CAMERA_DEVICE_LABEL[c.kind] || c.kind,
+    c.fov >= 360 ? "360° · whole room" : `${c.fov}°`,
+    c.fov >= 360 ? "—" : `${Math.round(((c.angle % 360) + 360) % 360)}°`,
+    `${+c.z.toFixed(2)} m`,
+    `${c.x.toFixed(2)}, ${c.y.toFixed(2)} m`,
+  ]);
+
+const CAMERA_CAVEAT =
+  "Field of view is the lens's horizontal angle on the plan; it does not account for what furniture or people block.";
+
+// Every camera the plan places, wherever it is mounted — the same list the 3D view and
+// the sightline analysis use, so nothing here is a second opinion.
+const planCameras = (state) => placedCameras(state.devices, placedScreens(state.devices, state.room));
+
+function drawCameraCoverage(doc, y, src, cameras) {
+  const { state, newPage } = src;
+  drawCoveragePlan(doc, y, src, (ctx) => drawCameraWedges(doc, ctx, state.room, cameras));
+  let cursorY = drawCameraLegend(doc, MARGIN, y + COVERAGE_PLAN_H + 4, cameras) + 2;
+  cursorY = drawDeviceTable(doc, cursorY, cameraTableRows(cameras), newPage, CAMERA_TABLE_COLS) + 2;
+
+  if (cursorY + 7 > CONTENT_BOTTOM) cursorY = newPage();
+  doc.setFont("helvetica", "italic");
+  doc.setFontSize(7.5);
+  setText(doc, SLATE_500);
+  doc.splitTextToSize(CAMERA_CAVEAT, CONTENT_W).forEach((line, i) => doc.text(line, MARGIN, cursorY + 2 + i * 3.4));
+  return cursorY + 5;
 }
 
 // --- recommended notes ---------------------------------------------------------------------
@@ -1383,7 +1577,12 @@ export async function exportRoomConfigPdf({ state, layoutResult, removedChairInd
   // in this whole export, and doing them first means everything below can stay
   // synchronous. Photos are decoded to data URLs entirely in memory (canvas), never
   // sent anywhere — nothing about this export touches a server.
-  const diagramCanvas = await renderDiagramToCanvas(diagramElement);
+  // The reseller report strips the on-screen coverage out of the layout picture: it
+  // gets a page per kind of coverage later, and stacking mic, speaker and camera on the
+  // layout diagram made one unreadable wash. A customer report has no coverage pages,
+  // so its plan keeps the rings it has always carried (and the caveat that goes with
+  // them).
+  const diagramPlan = await renderDiagramToCanvas(diagramElement, !customer);
   const photos = images.length ? await Promise.all(images.map(loadImageFile)) : [];
 
   const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
@@ -1414,17 +1613,19 @@ export async function exportRoomConfigPdf({ state, layoutResult, removedChairInd
   const diagramBoxW = CONTENT_W;
   ensureSpace(SECTION_TITLE_H + diagramH + 4 + LEGEND_H);
   y = drawSectionTitle(doc, y, "Room Layout Diagram");
-  if (diagramCanvas) {
-    drawDiagramImage(doc, y, diagramH, diagramBoxW, diagramCanvas);
+  if (diagramPlan) {
+    drawDiagramImage(doc, y, diagramH, diagramBoxW, diagramPlan);
   } else {
     drawDiagram(doc, y, diagramH, diagramBoxW, state, layoutResult, removedChairIndices, chairOffsets);
   }
   y += diagramH + 4;
   y = drawDiagramLegendRow(doc, MARGIN, y, customer ? customerLegend(state.layout) : undefined) + 2;
-  // Only the rasterized live plan carries the coverage rings (the vector fallback draws
-  // none), so the caveat follows that picture exactly — on every report, not just the
-  // reseller's, since a customer plan keeps its all-in-one and its rings with it.
-  if (diagramCanvas && hasAudioSources(state)) y = drawCoverageCaveat(doc, y + 1.5);
+  // The caveat follows the rings, and only a customer's plan still has them here: an
+  // all-in-one's mic and speaker reach are drawn on it, and without the hedge the
+  // picture implies an acoustic survey nobody performed (spec §10). The reseller's copy
+  // of this plan is now bare, and its caveat sits on the coverage pages that do show
+  // reach — as does the vector fallback's, which draws no rings either way.
+  if (customer && diagramPlan && hasAudioSources(state)) y = drawCoverageCaveat(doc, y + 1.5);
   y += 3;
 
   const summary = layoutSummaryGrid(doc, state, audience, unconfirmed);
@@ -1448,13 +1649,25 @@ export async function exportRoomConfigPdf({ state, layoutResult, removedChairInd
     y = drawDeviceTable(doc, y, deviceRows, newPage) + 2;
   }
 
-  // Audio coverage: what each mic and speaker reaches, and the seats nothing does.
+  // Coverage: camera, then microphone, then speaker — each on a page of its own.
+  // Overlaid on one plan these were an unreadable wash of circles and wedges, which
+  // defeats the point: an integrator reads this section to check one device's reach.
   // Reseller-only, like the device table — a customer's report carries no devices.
-  if (!customer && hasAudioSources(state)) {
-    // Keep the title with the plan, its legend and the first couple of table rows.
-    ensureSpace(SECTION_TITLE_H + AUDIO_PLAN_H + 11 + DEVICE_TABLE_HEADER_H + DEVICE_TABLE_ROW_H * 2);
-    y = drawSectionTitle(doc, y, "Audio Coverage");
-    y = drawAudioCoverage(doc, y, state, layoutResult, removedChairIndices, chairOffsets, newPage) + 4;
+  if (!customer) {
+    const cameras = planCameras(state);
+    const src = { state, layoutResult, removedChairIndices, chairOffsets, newPage, plan: diagramPlan };
+    const coverage = [
+      cameras.length && ["Camera Coverage", (yy) => drawCameraCoverage(doc, yy, src, cameras)],
+      micCoverageReport(state).sources.length && ["Microphone Coverage", (yy) => drawAudioCoverage(doc, yy, "mic", src)],
+      speakerCoverageReport(state).sources.length && ["Speaker Coverage", (yy) => drawAudioCoverage(doc, yy, "speaker", src)],
+    ].filter(Boolean);
+    // Each section always draws a full plan, so starting every one on a fresh page can
+    // never leave a blank one behind.
+    coverage.forEach(([title, draw]) => {
+      y = newPage();
+      y = drawSectionTitle(doc, y, title);
+      y = draw(y) + 4;
+    });
   }
 
   if (state.additionalNotes?.trim()) {

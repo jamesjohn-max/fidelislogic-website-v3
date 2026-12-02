@@ -1,6 +1,8 @@
 import * as THREE from "three";
 import { WALL_T, buildRoomScene, cutAwayWalls, overviewCameraPose } from "./buildRoomScene";
 import { ROOMZ_SIZE, WIRED_SIZE } from "./roomzScheduler";
+import { createPipeline } from "./renderPipeline";
+import { peopleModelsIfLoaded } from "./buildPersonGltf";
 import { placedCameras, placedScreens } from "../../../lib/roomSightlines";
 
 export const SNAPSHOT_WATERMARK = "Made using Room Planner from Fidelis Logic";
@@ -23,18 +25,23 @@ export async function renderRoomSnapshots({ room, layoutResult, tableOffset, sea
   }
   const screens = placedScreens(devices, room);
   const cameras = placedCameras(devices, screens);
-  const built = buildRoomScene({ room, layoutResult, tableOffset, seats, screens, cameras, devices, finishes, audioPreference, roomName });
+  // The same characters the 3D view is showing, when they are already loaded — so the
+  // report's pictures and the screen agree about who is in the room.
+  const built = buildRoomScene({ room, layoutResult, tableOffset, seats, screens, cameras, devices, finishes, audioPreference, roomName, renderer, humanModel: peopleModelsIfLoaded() });
   const extras = [];
   try {
     renderer.setPixelRatio(1);
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    renderer.toneMapping = THREE.NeutralToneMapping; // keeps whites white
-    renderer.toneMappingExposure = 1.05;
+    // Matched to the on-screen viewer, so the report's stills and the view the plan was
+    // approved in are the same picture.
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.4;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.localClippingEnabled = true;
-    // A light backdrop reads better on a white page than the on-screen navy.
-    renderer.setClearColor(0xeef2f6);
+    // The white backdrop of the reference illustration, which is also what the room
+    // sits best on in a printed report.
+    renderer.setClearColor(0xffffff);
     built.overlays.visible = false;
     // Both pictures look from outside the room, where the window view would float.
     built.views.forEach((v) => { v.visible = false; });
@@ -57,9 +64,17 @@ export async function renderRoomSnapshots({ room, layoutResult, tableOffset, sea
 
 // Renders the scene from `camera` at a size and copies it out, so the renderer can be
 // reused for the next view.
+// Each still is a different size, so its pipeline is built and thrown away with it —
+// an export renders a handful of frames, where keeping one around would mean resizing
+// render targets that nothing else uses.
 function capture(renderer, scene, camera, width, height) {
   renderer.setSize(width, height, false);
-  renderer.render(scene, camera);
+  const pipeline = createPipeline(renderer, scene, camera, width, height);
+  try {
+    pipeline.render();
+  } finally {
+    pipeline.dispose();
+  }
   const c = document.createElement("canvas");
   c.width = width;
   c.height = height;
@@ -133,7 +148,9 @@ function renderOutside(renderer, built, room, extras) {
   corridor.position.y = -0.004;
   corridor.receiveShadow = true;
   scene.add(corridor);
-  const front = new THREE.DirectionalLight(0xffffff, 1.0);
+  // Half what it was: the scene is lit brighter and tone-mapped filmically now, so the
+  // old corridor fill pushed the entrance wall into clipping.
+  const front = new THREE.DirectionalLight(0xffffff, 0.45);
   scene.add(front, front.target);
   extras.push(glass, outline, corridor, surround);
   built.ceiling.visible = true;
