@@ -9,6 +9,7 @@ import {
   PALETTE,
   roomTheme,
   floorFinish,
+  CEILING_GLOW,
   ceilingColor as ceilingColorFor,
   topFinish,
   createStyleKit,
@@ -577,7 +578,7 @@ export function buildRoomScene({ room, layoutResult, tableOffset, seats, seatSou
       metalness: floorSpec.metalness ?? 0,
     }),
     // Lit mostly by its own light fittings, which the key light can't reach.
-    ceiling: mat(ceilingColor, { roughness: 1, emissive: ceilingColor, emissiveIntensity: 0.3 }),
+    ceiling: mat(ceilingColor, { roughness: 1, emissive: ceilingColor, emissiveIntensity: CEILING_GLOW }),
     top: finishes.tableTopMaterial === "Glass"
       ? new THREE.MeshPhysicalMaterial({ color: 0xcfd8dc, roughness: 0.05, transmission: 0.6, transparent: true, opacity: 0.55, thickness: 0.02 })
       // A lacquered top: the environment does the reflecting, so a low roughness is
@@ -602,14 +603,20 @@ export function buildRoomScene({ room, layoutResult, tableOffset, seats, seatSou
     // See-through, so how much of the screen it hides still shows.
     blocker: mat(0xef4444, { roughness: 0.6, emissive: 0x5a1010, transparent: true, opacity: 0.5, depthWrite: false }),
     metal: mat(PALETTE.chrome, { metalness: 0.85, roughness: 0.25 }),
-    device: mat(0x1a1c20, { roughness: 0.4 }),
+    // Dark grey, not near-black. Black devices read as holes rather than objects, and
+    // on a dark table top a black puck disappears into it altogether.
+    device: mat(0x44484e, { roughness: 0.4 }),
     // No self-glow: the environment map lights it now, and the glow only flattened a
     // door that is one of the largest plain surfaces in the room.
     door: mat(PALETTE.doorWhite, { roughness: 0.45 }),
     doorFrame: mat(PALETTE.frameGrey, { roughness: 0.35 }),
     // Ceiling mics and speakers: faded in the overview, where they'd float over the
     // table with the ceiling lifted off.
-    ceilingDevice: mat(0xf4f4f2, { transparent: true, emissive: 0xf4f4f2, emissiveIntensity: 0.35 }),
+    // Ceiling mics and speakers were near-white and self-lit against a near-white
+    // ceiling, which is the one place in the room where that makes a device invisible.
+    // They are the same dark grey as the rest; `transparent` stays because the overview
+    // fades them (see RoomViewer3D), not because they are glass.
+    ceilingDevice: mat(0x4e5258, { transparent: true, roughness: 0.5 }),
   };
   disposables.push(kit);
 

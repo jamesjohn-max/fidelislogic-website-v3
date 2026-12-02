@@ -9,10 +9,10 @@ import { HEIGHTS } from "../../../lib/roomSightlines";
 
 export const PALETTE = {
   // Shell.
-  wall: 0xc5cbd4,
-  wallFeature: 0xbcc3cc,
+  wall: 0x9fa8b5,
+  wallFeature: 0x939cab,
   floor: 0xe7e9ec,
-  ceiling: 0xf6f7f8,
+  ceiling: 0xe3e6e9,
   skirting: 0xdfe2e6,
   // Table and casework.
   tableWhite: 0xf6f7f8,
@@ -41,8 +41,11 @@ export const PALETTE = {
 };
 
 // Every wall is the cool blue-grey; the display wall is a shade deeper.
-export const WALL_MAIN = { color: PALETTE.wall, texture: "plaster", roughness: 0.78, relief: 2.5, reliefScale: 0.45 };
-export const WALL_FEATURE = { color: PALETTE.wallFeature, texture: "plaster", roughness: 0.82, relief: 2.5, reliefScale: 0.45 };
+// Matt emulsion, not eggshell. Roughness in the 0.7s left a sheen that the environment
+// map swept across a whole wall, and a wall that big catching a highlight is most of
+// what reads as "reflective" — darkening it alone does not fix that.
+export const WALL_MAIN = { color: PALETTE.wall, texture: "plaster", roughness: 0.92, relief: 2.5, reliefScale: 0.45 };
+export const WALL_FEATURE = { color: PALETTE.wallFeature, texture: "plaster", roughness: 0.94, relief: 2.5, reliefScale: 0.45 };
 // The floor the plan says, not one floor for everyone: a hardwood floor and a tiled one
 // are nothing alike to stand in, and rendering both as pale resin contradicts a choice
 // the user made on the Finishes step. `tile` is the real-world size of one repeat in
@@ -65,6 +68,11 @@ export const floorFinish = (type) => {
   }
 };
 export const ceilingColor = (type) => (type === "Exposed / Open Ceiling" ? 0x8e9094 : PALETTE.ceiling);
+// How much the ceiling lifts itself. It is lit mostly by its own fittings, which the key
+// light cannot reach, so it carries some self-glow — but at a third it read as a lit
+// panel rather than a painted surface, and with the walls that pale the whole shell
+// looked wet. Tone mapping at 1.4 lifts it again on top of this.
+export const CEILING_GLOW = 0.12;
 // Table tops are dark brown, and carry the grain or the stone the plan asked for. A
 // white lacquered top was the old default for every material, which made the largest
 // surface in the picture say nothing about the specification underneath it — and in a
@@ -108,16 +116,16 @@ const THEMES = {
   // Focus booth: small, warm and soft. Domestic greige with a dark acoustic-felt wall
   // behind the display (which is what these rooms really get, for the echo), and a grey
   // fabric task chair rather than executive leather.
-  focus: { wall: 0xd3ccc2, feature: 0x565049, leather: 0x6f737a, seam: 0x595d64, credenza: false },
+  focus: { wall: 0xb3aca1, feature: 0x565049, leather: 0x6f737a, seam: 0x595d64, credenza: false },
   // The everyday meeting room: the reference interior, unchanged.
   meeting: { wall: PALETTE.wall, feature: PALETTE.wallFeature, leather: PALETTE.leather, seam: PALETTE.leatherDark, credenza: true },
   // Boardroom: warm taupe walls, a walnut display wall, and darker leather. Heavier and
   // more expensive-looking than the room next door, which is the point of a boardroom.
-  boardroom: { wall: 0xbdb5a9, feature: 0x5b4334, leather: 0x4b3024, seam: 0x3a251c, credenza: true },
+  boardroom: { wall: 0x9d9589, feature: 0x5b4334, leather: 0x4b3024, seam: 0x3a251c, credenza: true },
   // Town hall or training room: cooler and flatter, like a divisible function space. A
   // mid-slate display wall, dark fabric seating, and no credenza — the front of the room
   // is a stage, not casework.
-  assembly: { wall: 0xd2d6dd, feature: 0x8a939f, leather: 0x474c54, seam: 0x383c43, credenza: false },
+  assembly: { wall: 0xafb4be, feature: 0x8a939f, leather: 0x474c54, seam: 0x383c43, credenza: false },
 };
 
 export function roomTheme({ room, seats, hasTable }) {
