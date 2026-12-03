@@ -43,10 +43,27 @@ function NumberField({ id, label, value, min, max, step, helper, onChange, decim
   const shown = (v) => (empty ? "" : formatNum(v, decimals));
   const [text, setText] = useState(() => shown(value));
   const focusedRef = useRef(false);
+  const innerRef = useRef(null);
+  // The handler is kept in a ref and the listener attached once: it has to be a native
+  // non-passive listener (React registers `wheel` passively, so preventDefault inside
+  // onWheel is ignored), and re-attaching it on every keystroke would be wasteful.
+  const onWheelRef = useRef(null);
+  // One flick of a trackpad is a stream of small deltas, so steps are taken from an
+  // accumulated distance rather than one per event — otherwise a single two-finger
+  // scroll runs the value straight to its limit.
+  const wheelDistance = useRef(0);
 
   useEffect(() => {
     if (!focusedRef.current) setText(empty ? "" : formatNum(value, decimals));
   }, [value, decimals, empty]);
+
+  useEffect(() => {
+    const el = innerRef.current;
+    if (!el) return undefined;
+    const handler = (e) => onWheelRef.current?.(e);
+    el.addEventListener("wheel", handler, { passive: false });
+    return () => el.removeEventListener("wheel", handler);
+  }, []);
 
   const commit = (raw) => {
     const n = parseFloat(raw);
@@ -62,6 +79,31 @@ function NumberField({ id, label, value, min, max, step, helper, onChange, decim
     setText(formatNum(next, decimals));
   };
 
+  // The wheel steps the value, but only once the field has been focused — scrolling
+  // the page with the pointer happening to pass over a field must never change it,
+  // which is the whole reason this control used to refuse the wheel outright.
+  // A mouse reports one decisive jump per click of the wheel (and in line units in some
+  // browsers); a trackpad reports a stream of small pixel deltas. A click is worth
+  // exactly one step — five would make the field unusable with a mouse — while the
+  // small deltas are accumulated so a flick stays smooth instead of flying to the limit.
+  const WHEEL_NOTCH = 24; // px of trackpad travel per step
+  const MOUSE_CLICK_DELTA = 50; // a jump this big is a wheel click, not a flick
+  onWheelRef.current = (e) => {
+    if (disabled || !focusedRef.current) return;
+    e.preventDefault();
+    // Scrolling up is a negative delta and should raise the value.
+    if (e.deltaMode !== 0 || Math.abs(e.deltaY) >= MOUSE_CLICK_DELTA) {
+      wheelDistance.current = 0;
+      bump(-Math.sign(e.deltaY) * step);
+      return;
+    }
+    wheelDistance.current += e.deltaY;
+    const notches = Math.trunc(wheelDistance.current / WHEEL_NOTCH);
+    if (!notches) return;
+    wheelDistance.current -= notches * WHEEL_NOTCH;
+    bump(-notches * step);
+  };
+
   return (
     <div className={`flex min-w-0 flex-col gap-1 ${disabled ? "opacity-40" : ""} ${className}`}>
       {label && <FieldLabel htmlFor={id}>{label}</FieldLabel>}
@@ -74,7 +116,11 @@ function NumberField({ id, label, value, min, max, step, helper, onChange, decim
           <Minus className="h-3.5 w-3.5" />
         </button>
         <input
-          ref={inputRef}
+          ref={(el) => {
+            innerRef.current = el;
+            if (typeof inputRef === "function") inputRef(el);
+            else if (inputRef) inputRef.current = el;
+          }}
           id={id}
           type="text"
           inputMode="decimal"
@@ -94,8 +140,12 @@ function NumberField({ id, label, value, min, max, step, helper, onChange, decim
           onKeyDown={(e) => {
             if (e.key === "Enter") e.currentTarget.blur();
             if (e.key === "Escape") { setText(shown(value)); e.currentTarget.blur(); }
+            // The keyboard's half of the wheel: a stepper that can only be driven by
+            // scrolling would put the quickest way to change a value out of reach of
+            // anyone not using a mouse.
+            if (e.key === "ArrowUp") { e.preventDefault(); bump(step); }
+            if (e.key === "ArrowDown") { e.preventDefault(); bump(-step); }
           }}
-          onWheel={(e) => e.currentTarget.blur()}
           className="h-full w-full min-w-0 border-x rc-border bg-transparent text-center text-[15px] font-semibold tabular-nums rc-ink outline-none disabled:cursor-not-allowed"
         />
         <button type="button" aria-label={`Increase ${label || id}`} disabled={disabled || (!empty && value >= max)} onClick={() => bump(step)} className={STEPPER_BUTTON}>

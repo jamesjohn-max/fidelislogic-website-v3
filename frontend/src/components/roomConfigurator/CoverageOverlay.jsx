@@ -53,8 +53,11 @@ export function MicRange({ source, room, labelScale, stagger = 0 }) {
       </text>
     );
   };
+  // `data-coverage` marks this as an overlay rather than part of the room: the PDF
+  // export strips these out to rasterize the layout on its own, then draws one kind of
+  // coverage back over it per page.
   return (
-    <g pointerEvents="none">
+    <g pointerEvents="none" data-coverage={isSpeaker ? "speaker" : "mic"}>
       <defs>
         <clipPath id={clipId}>
           <rect x={0} y={0} width={room.length} height={room.width} />

@@ -22,27 +22,31 @@ import { CoverageOverlay } from "./CoverageOverlay";
 import { RangeControl } from "./RangeControl";
 import "./roomConfigurator.css";
 
-// Two colour sets for the plan: dark to sit in the page, and light for the PDF, which is
-// rendered from a copy of this SVG drawn with the print colours.
+// The plan is drawn on paper, on screen as well as in the PDF. A floor plan belongs to
+// the world of setting-out drawings — pale stock, a drafting grid, graphite wall lines,
+// colour only where a device sits — and the planner's page around it is a light surface,
+// so a dark plan read as a hole cut in it rather than as the drawing it is.
+// Lightness carries the structure on one hue: page white, a slightly deeper margin to
+// ring the room, and the floor lighter again, so the eye lands inside the walls.
+const PAPER = {
+  margin: "#E7ECF2", floor: "#F8FAFC", grid: "#E2E8F0", wall: "#334155",
+  tableFill: "#E3E9F1", tableStroke: "#5B6B82", tableFillSel: "#DBEAFE", tableStrokeSel: "#2563EB", podTick: "#94A3B8",
+  chairSeat: "#EEF1F6", chairAccent: "#B9C3D1", chairStroke: "#7C8BA1", chairSeatSel: "#DBEAFE", chairAccentSel: "#93C5FD", chairStrokeSel: "#2563EB",
+  device: "#2563EB", deviceStroke: "#1D4ED8", deviceAccent: "#E2E8F0", deviceSel: "#2563EB", deviceStrokeSel: "#1D4ED8", deviceAccentSel: "#DBEAFE",
+  select: "#2563EB", fov: "#2563EB", fovLabel: "#1D4ED8",
+  label: "#334155", halo: "#FFFFFF", rulerMinor: "#CBD5E1", rulerMajor: "#64748B", rulerLabel: "#94A3B8",
+  handleFill: "#FFFFFF", badgeFill: "#0F172A", badgeText: "#FFFFFF", badgeStroke: "#FFFFFF", coord: "#0F172A",
+};
+
+// One paper, two uses. `theme` now only decides whether the plan is interactive (see
+// `interactive` below) and what the few values below have to carry on a screen.
 const PALETTES = {
-  screen: {
-    margin: "#0A101C", floor: "#111A2A", grid: "#1E293B", wall: "#94A3B8",
-    tableFill: "#1C2840", tableStroke: "#64748B", tableFillSel: "#1E3A8A", tableStrokeSel: "#60A5FA", podTick: "#64748B",
-    chairSeat: "#27344A", chairAccent: "#3E4D66", chairStroke: "#8391A7", chairSeatSel: "#1E3A8A", chairAccentSel: "#3B82F6", chairStrokeSel: "#93C5FD",
-    device: "#2563EB", deviceStroke: "#60A5FA", deviceAccent: "#DBEAFE", deviceSel: "#3B82F6", deviceStrokeSel: "#BFDBFE", deviceAccentSel: "#EFF6FF",
-    select: "#60A5FA", fov: "#3B82F6", fovLabel: "#93C5FD",
-    label: "#CBD5E1", halo: "#111A2A", rulerMinor: "#334155", rulerMajor: "#64748B", rulerLabel: "#7C8BA1",
-    handleFill: "#0B1220", badgeFill: "#E2E8F0", badgeText: "#0F172A", badgeStroke: "#0B1220", coord: "#F1F5F9",
-  },
-  print: {
-    margin: "#E7ECF2", floor: "#F8FAFC", grid: "#E2E8F0", wall: "#334155",
-    tableFill: "#E3E9F1", tableStroke: "#5B6B82", tableFillSel: "#DBEAFE", tableStrokeSel: "#2563EB", podTick: "#94A3B8",
-    chairSeat: "#EEF1F6", chairAccent: "#B9C3D1", chairStroke: "#7C8BA1", chairSeatSel: "#DBEAFE", chairAccentSel: "#93C5FD", chairStrokeSel: "#2563EB",
-    device: "#2563EB", deviceStroke: "#1D4ED8", deviceAccent: "#E2E8F0", deviceSel: "#2563EB", deviceStrokeSel: "#1D4ED8", deviceAccentSel: "#DBEAFE",
-    select: "#2563EB", fov: "#2563EB", fovLabel: "#1D4ED8",
-    label: "#334155", halo: "#FFFFFF", rulerMinor: "#CBD5E1", rulerMajor: "#64748B", rulerLabel: "#94A3B8",
-    handleFill: "#FFFFFF", badgeFill: "#0F172A", badgeText: "#FFFFFF", badgeStroke: "#FFFFFF", coord: "#0F172A",
-  },
+  // The ruler labels are the one value the printed sheet and the page disagree on: at
+  // print resolution slate-400 is legible on the margin, but on screen it is ink on a
+  // control and measures about 2.1:1 there. slate-500 holds about 4.3:1 on the same
+  // margin and still reads as a measurement mark rather than a heading.
+  screen: { ...PAPER, rulerLabel: "#64748B" },
+  print: PAPER,
 };
 
 // A device's fill, outline and detail colours, selected or not.
@@ -262,8 +266,9 @@ function ViewCone({ cam, room }) {
   const poly = useMemo(() => generateFovPolygon(cam.x, cam.y, cam.angle, fov, room), [cam.x, cam.y, cam.angle, fov, room]);
   const edges = useMemo(() => fovEdgeRays(cam.x, cam.y, cam.angle, fov, room), [cam.x, cam.y, cam.angle, fov, room]);
   const pointsAttr = poly.map((p) => `${p.x.toFixed(3)},${p.y.toFixed(3)}`).join(" ");
+  // See CoverageOverlay: `data-coverage` marks an overlay the PDF export strips off.
   return (
-    <g pointerEvents="none">
+    <g pointerEvents="none" data-coverage="camera">
       <polygon points={pointsAttr} fill={c.fov} fillOpacity={0.12} />
       <line x1={cam.x} y1={cam.y} x2={edges[0].x} y2={edges[0].y} stroke={c.fov} strokeOpacity={0.5} strokeWidth={1} strokeDasharray="4 4" vectorEffect="non-scaling-stroke" />
       <line x1={cam.x} y1={cam.y} x2={edges[1].x} y2={edges[1].y} stroke={c.fov} strokeOpacity={0.5} strokeWidth={1} strokeDasharray="4 4" vectorEffect="non-scaling-stroke" />
@@ -1091,7 +1096,9 @@ export function RoomCanvas({
           <div className="rc-plan-frame relative">
             <div
               ref={diagramRef}
-              className={`h-full w-full overflow-hidden rounded-3xl border rc-border shadow-sm${theme === "screen" ? " rc-stage" : ""}`}
+              // No `rc-stage`: the plan is a light surface now, so the ink, line and
+              // panel tokens are the page's own and need no flipping.
+              className="h-full w-full overflow-hidden rounded-3xl border rc-border shadow-sm"
               style={{ backgroundColor: palette.margin }}
             >
               <svg

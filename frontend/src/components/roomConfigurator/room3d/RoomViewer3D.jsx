@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
+import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { Armchair, Camera, ChevronDown, ChevronLeft, ChevronRight, Eye, EyeOff, Box, Users } from "lucide-react";
 import { buildRoomScene, cutAwayWalls, overviewCameraPose, toWorld } from "./buildRoomScene";
+import { createPipeline } from "./renderPipeline";
+import { gltfPeopleRequested, loadPeopleModels, PEOPLE_MODEL_URLS } from "./buildPersonGltf";
 import { HEIGHTS, placedCameras, placedScreens, roomSightlineSummary, seatExperience } from "../../../lib/roomSightlines";
 
 // The review step's 3D view: the plan built as a room you can orbit, then sit in any
@@ -130,6 +133,10 @@ export default function RoomViewer3D({ room, layoutResult, tableOffset, seats, d
   // Folded on a phone, where it would cover most of the view.
   const [detailsOpen, setDetailsOpen] = useState(() => typeof window === "undefined" || window.matchMedia("(min-width: 640px)").matches);
   const [sceneVersion, setSceneVersion] = useState(0);
+  // The rigged-character prototype (see buildPersonGltf). Null until a model is both
+  // asked for and loaded, and the room is built with the procedural people meanwhile —
+  // so a slow or missing download costs nothing but the figures staying as they are.
+  const [humanModel, setHumanModel] = useState(null);
 
   const screens = useMemo(() => placedScreens(devices, room), [devices, room]);
   const cameras = useMemo(() => placedCameras(devices, screens), [devices, screens]);
@@ -153,11 +160,16 @@ export default function RoomViewer3D({ room, layoutResult, tableOffset, seats, d
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    renderer.toneMapping = THREE.NeutralToneMapping; // keeps whites white
-    renderer.toneMappingExposure = 1.05;
+    // Filmic: highlights roll off instead of clipping, which is what stops a lit white
+    // table reading as a flat white shape.
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.4;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.localClippingEnabled = true;
-    renderer.setClearColor(0x0b1220);
+    // The reference illustration's white backdrop. The chrome floating over the view
+    // is its own dark pill with white ink, so it stays legible on it, and the room's
+    // soft drop shadow — invisible against the old navy — now reads.
+    renderer.setClearColor(0xffffff);
     renderer.domElement.className = "block h-full w-full touch-none select-none";
     renderer.domElement.setAttribute("aria-hidden", "true");
     container.prepend(renderer.domElement);
@@ -192,6 +204,7 @@ export default function RoomViewer3D({ room, layoutResult, tableOffset, seats, d
       const { clientWidth: w, clientHeight: h } = container;
       if (!w || !h) return;
       renderer.setSize(w, h, false);
+      state.pipeline?.setSize(w * renderer.getPixelRatio(), h * renderer.getPixelRatio());
       camera.aspect = w / h;
       if (state.onResize) state.onResize();
       camera.updateProjectionMatrix();
@@ -224,7 +237,8 @@ export default function RoomViewer3D({ room, layoutResult, tableOffset, seats, d
       state.dirty = false;
       // Cut away the walls between the camera and the room, so the overview sees in.
       cutAwayWalls(state.built.walls, camera.position, state.mode === "overview", state.built.wallItems);
-      renderer.render(state.built.scene, camera);
+      if (state.pipeline) state.pipeline.render();
+      else renderer.render(state.built.scene, camera);
     };
     raf = requestAnimationFrame(tick);
 
@@ -232,6 +246,7 @@ export default function RoomViewer3D({ room, layoutResult, tableOffset, seats, d
       cancelAnimationFrame(raf);
       ro.disconnect();
       controls.dispose();
+      state.pipeline?.dispose();
       state.built?.dispose();
       state.sightlines?.traverse((o) => { o.geometry?.dispose(); o.material?.dispose(); });
       renderer.dispose();
@@ -240,16 +255,32 @@ export default function RoomViewer3D({ room, layoutResult, tableOffset, seats, d
     };
   }, []);
 
+  useEffect(() => {
+    if (!gltfPeopleRequested()) return undefined;
+    let live = true;
+    loadPeopleModels()
+      .then((models) => live && setHumanModel(models))
+      .catch((e) => console.warn(`[room planner] no rigged people from ${PEOPLE_MODEL_URLS.join(", ")}: ${e.message}`));
+    return () => {
+      live = false;
+    };
+  }, []);
+
   // --- the scene: rebuilt whenever the plan changes ----------------------------------
   useEffect(() => {
     const s = three.current;
     if (!s) return;
     s.built?.dispose();
-    s.built = buildRoomScene({ room, layoutResult, tableOffset, seats, screens, cameras, devices, finishes, audioPreference, roomName });
+    s.pipeline?.dispose();
+    // The renderer goes in so the scene can bake its studio environment map.
+    s.built = buildRoomScene({ room, layoutResult, tableOffset, seats, screens, cameras, devices, finishes, audioPreference, roomName, renderer: s.renderer, humanModel });
+    // The pipeline holds this scene and camera, so it is rebuilt whenever the plan is.
+    const buffer = s.renderer.getDrawingBufferSize(new THREE.Vector2());
+    s.pipeline = createPipeline(s.renderer, s.built.scene, s.camera, buffer.x, buffer.y);
     s.sightlines = null;
     s.dirty = true;
     setSceneVersion((v) => v + 1);
-  }, [room, layoutResult, tableOffset, seats, screens, cameras, devices, finishes, audioPreference, roomName]);
+  }, [room, layoutResult, tableOffset, seats, screens, cameras, devices, finishes, audioPreference, roomName, humanModel]);
 
   // Where the overview starts: behind the room from the main screen, looking in.
   const overviewPose = useCallback(() => overviewCameraPose(room, screens, devices.door), [room, screens, devices.door]);
@@ -313,17 +344,38 @@ export default function RoomViewer3D({ room, layoutResult, tableOffset, seats, d
     }
     if (mode === "overview" && analysis && experience) {
       const g = new THREE.Group();
-      const eye = eyeOf(safeSeat);
-      const tube = (from, to, color, radius = 0.014, opacity = 0.95) => {
-        const geo = new THREE.TubeGeometry(new THREE.LineCurve3(from, to), 1, radius, 8, false);
+      const head = eyeOf(safeSeat);
+      // A line of sight leaves the face, not the middle of the skull: the origin is pushed
+      // out of the head towards whatever is being looked at.
+      const eyeTowards = (to) =>
+        head.clone().addScaledVector(new THREE.Vector3().subVectors(to, head).normalize(), HEIGHTS.headRadius);
+      // Dotted and semi-transparent, so a ray reads as a sight line rather than a rod
+      // bolted across the room, and the people and furniture it crosses stay visible. The
+      // dashes are real geometry, merged into one mesh per ray: LineDashedMaterial draws a
+      // hairline whatever width you ask of it, which disappears at this camera distance.
+      const ray = (to, color, radius = 0.014, opacity = 0.55) => {
+        const DASH = 0.075;
+        const GAP = 0.055;
+        const start = eyeTowards(to);
+        const dir = new THREE.Vector3().subVectors(to, start);
+        const len = dir.length();
+        const parts = [];
+        for (let d = 0; d + DASH <= len; d += DASH + GAP) {
+          const a = start.clone().addScaledVector(dir, d / len);
+          const b = start.clone().addScaledVector(dir, (d + DASH) / len);
+          parts.push(new THREE.TubeGeometry(new THREE.LineCurve3(a, b), 1, radius, 6, false));
+        }
+        if (!parts.length) return;
+        const geo = mergeGeometries(parts);
+        parts.forEach((part) => part.dispose());
         g.add(new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthTest: false })));
       };
       experience.views.forEach((v, i) => {
-        tube(eye, toWorld(room, v.screen.x, v.screen.y, v.screen.center), RATING_COLOR[v.rating], i === 0 ? 0.016 : 0.009, i === 0 ? 0.95 : 0.5);
+        ray(toWorld(room, v.screen.x, v.screen.y, v.screen.center), RATING_COLOR[v.rating], i === 0 ? 0.016 : 0.009, i === 0 ? 0.78 : 0.42);
       });
-      experience.seenBy.forEach((c) => tube(toWorld(room, c.x, c.y, c.z), eye, 0x22d3ee, 0.008, 0.6));
+      experience.seenBy.forEach((c) => ray(toWorld(room, c.x, c.y, c.z), 0x22d3ee, 0.008, 0.5));
       const marker = new THREE.Mesh(new THREE.SphereGeometry(0.06, 16, 12), new THREE.MeshBasicMaterial({ color: 0x60a5fa, depthTest: false }));
-      marker.position.copy(eye);
+      marker.position.copy(head);
       g.add(marker);
       g.renderOrder = 10;
       g.traverse((o) => { o.renderOrder = 10; });
@@ -492,7 +544,7 @@ export default function RoomViewer3D({ room, layoutResult, tableOffset, seats, d
       onKeyDown={onKeyDown}
       role="application"
       aria-label="3D view of the room. Arrow keys move between seats, Enter sits in the selected seat, Escape returns to the overview."
-      className="rc-stage relative h-full w-full overflow-hidden rounded-3xl border border-white/[0.08] outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+      className="rc-stage relative h-full w-full overflow-hidden rounded-3xl border border-slate-200 bg-white outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
     >
       {/* Top bar: which view, and whether people are drawn in. */}
       <div className="pointer-events-none absolute inset-x-0 top-0 flex flex-wrap items-start justify-between gap-2 p-3">
